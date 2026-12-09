@@ -1,0 +1,83 @@
+name: SBOM
+
+# CycloneDX SBOMs of this site's dependencies, for matching the installed
+# versions against published advisories (OSV, CISA KEV). The lockfiles stay the
+# source of truth: SBOMs are build outputs and are never committed.
+#
+# Each push to main uploads them as a run artifact (per commit). It also
+# replaces the assets of the prerelease "sbom-latest", a stable download URL:
+#   https://github.com/<owner>/<repo>/releases/download/sbom-latest/<file>.cdx.json
+# Files: source.cdx.json (from the lockfiles, dev dependencies included).
+# The job builds nothing and never fails the push (continue-on-error).
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sbom-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # Trivy 0.76.2, pinned by digest.
+  TRIVY_IMAGE: aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
+  # Base image of the Dockerfile's final stage (OS packages), or empty.
+  BASE_IMAGE: ""
+
+jobs:
+  sbom:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    continue-on-error: true
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Source SBOM from the lockfiles
+        run: |
+          mkdir -p sbom
+          name="${{ github.event.repository.name }}"
+          git archive HEAD | docker run --rm -i --entrypoint sh "$TRIVY_IMAGE" -c \
+            "mkdir -p /src/$name && tar -x -C /src/$name && trivy fs --quiet --include-dev-deps --format cyclonedx /src/$name" \
+            > sbom/source.cdx.json
+
+      - name: Base image SBOM
+        if: env.BASE_IMAGE != ''
+        run: |
+          docker run --rm "$TRIVY_IMAGE" image --quiet --format cyclonedx --image-src remote "$BASE_IMAGE" \
+            > sbom/base-image.cdx.json || { echo "::warning::base image SBOM failed"; rm -f sbom/base-image.cdx.json; }
+
+      - name: Check the SBOMs
+        run: |
+          for f in sbom/*.cdx.json; do
+            if ! n=$(jq -e 'select(.bomFormat == "CycloneDX") | .components | length' "$f"); then
+              echo "::warning::$f is not a CycloneDX document"; rm -f "$f"; continue
+            fi
+            echo "$f: $n components"
+            [ "$n" -gt 0 ] || rm -f "$f"
+          done
+          ls sbom/*.cdx.json
+
+      - name: Upload run artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sbom-${{ github.sha }}
+          path: sbom/
+
+      - name: Publish to the sbom-latest prerelease
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          notes="CycloneDX SBOMs of ${GITHUB_SHA::7}. Replaced on every push to main; not a software release."
+          if gh release view sbom-latest >/dev/null 2>&1; then
+            gh release edit sbom-latest --prerelease --notes "$notes"
+          else
+            gh release create sbom-latest --prerelease --target "$GITHUB_SHA" --title "SBOM (latest)" --notes "$notes"
+          fi
+          gh release upload sbom-latest sbom/*.cdx.json --clobber
